@@ -1,271 +1,282 @@
-"""WaterWise AI - CPU-friendly academic smart water management prototype."""
-import os,csv,io,re,secrets,sqlite3,json
-from pathlib import Path
-from datetime import datetime,date
+"""CreditGuard AI — educational credit-card fraud screening, not a banking decision system."""
+import csv
+import io
+import json
+import os
+import re
+import secrets
+import sqlite3
+from datetime import datetime, timezone
 from functools import wraps
-from flask import Flask,render_template,request,redirect,url_for,session,flash,Response,abort
-from werkzeug.security import generate_password_hash,check_password_hash
+from pathlib import Path
+
+from flask import Flask, abort, flash, g, redirect, render_template, request, Response, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
-from ml import COLS,train,forecast,screen_wastage,load,prepare
+from ml.engine import FIELDS, MODEL, METRICS, ROOT, predict as ai_predict, train as ai_train, validate
 
-ROOT=Path(__file__).resolve().parent
-DB=ROOT/'instance'/'waterwise.db'
-ROOT.joinpath('instance').mkdir(exist_ok=True)
 app=Flask(__name__)
-app.config['SECRET_KEY']=os.environ.get('WATERWISE_SECRET') or secrets.token_hex(32)
-app.config['MAX_CONTENT_LENGTH']=4*1024*1024
+app.config.update(SECRET_KEY=os.getenv('CREDITGUARD_SECRET_KEY',secrets.token_hex(32)),MAX_CONTENT_LENGTH=3*1024*1024,SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE='Lax')
+DB=ROOT/'instance'/'creditguard.db'
+DB.parent.mkdir(exist_ok=True)
 
-def conn():
-    c=sqlite3.connect(DB,timeout=10)
-    c.row_factory=sqlite3.Row
-    c.execute('PRAGMA foreign_keys=ON')
-    return c
+def db():
+    if 'db' not in g:
+        g.db=sqlite3.connect(DB,timeout=15)
+        g.db.row_factory=sqlite3.Row
+        g.db.execute('PRAGMA foreign_keys=ON')
+    return g.db
+
+@app.teardown_appcontext
+def close_db(_):
+    con=g.pop('db',None)
+    if con: con.close()
+
+def now(): return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
 def init_db():
-    with conn() as db:
-        db.executescript('''
-        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('admin','user')),created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS readings(id INTEGER PRIMARY KEY,day TEXT NOT NULL,zone TEXT NOT NULL,consumption_liters REAL NOT NULL,night_flow_lph REAL NOT NULL,temperature_c REAL NOT NULL,rainfall_mm REAL NOT NULL,source TEXT NOT NULL,UNIQUE(day,zone));
-        CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL,zone TEXT NOT NULL,location TEXT NOT NULL,description TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Submitted',response_note TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,FOREIGN KEY(user_id) REFERENCES users(id));
-        CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY,zone TEXT NOT NULL,title TEXT NOT NULL,message TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Active',created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS devices(id INTEGER PRIMARY KEY,code TEXT UNIQUE NOT NULL,zone TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'Active',installed_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,user_id INTEGER,action TEXT NOT NULL,created_at TEXT NOT NULL);
+    with sqlite3.connect(DB) as con:
+        con.executescript('''
+        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE NOT NULL,email TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'user',created TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS predictions(id INTEGER PRIMARY KEY,user_id INTEGER NOT NULL,created TEXT NOT NULL,source TEXT NOT NULL,inputs TEXT NOT NULL,score REAL NOT NULL,risk TEXT NOT NULL,reasons TEXT NOT NULL,review_status TEXT NOT NULL DEFAULT 'unreviewed',review_note TEXT NOT NULL DEFAULT '',FOREIGN KEY(user_id) REFERENCES users(id));
+        CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY,title TEXT NOT NULL,body TEXT NOT NULL,created TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS audits(id INTEGER PRIMARY KEY,user_id INTEGER,event TEXT NOT NULL,created TEXT NOT NULL);
         ''')
-        if not db.execute('SELECT 1 FROM users WHERE role=?',('admin',)).fetchone():
-            db.execute('INSERT INTO users(username,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',('admin','admin@waterwise.local',generate_password_hash(os.environ.get('WATERWISE_ADMIN_PASSWORD','admin')),'admin',datetime.now().isoformat(timespec='seconds')))
-        if not db.execute('SELECT 1 FROM readings LIMIT 1').fetchone():
-            with (ROOT/'datasets'/'sample_water_usage.csv').open(newline='',encoding='utf-8') as f:
-                db.executemany('INSERT INTO readings(day,zone,consumption_liters,night_flow_lph,temperature_c,rainfall_mm,source) VALUES(?,?,?,?,?,?,?)',[(r['date'],r['zone'],float(r['consumption_liters']),float(r['night_flow_lph']),float(r['temperature_c']),float(r['rainfall_mm']),'synthetic sample') for r in csv.DictReader(f)])
-        if not db.execute('SELECT 1 FROM devices LIMIT 1').fetchone():
-            db.executemany('INSERT INTO devices(code,zone,status,installed_at) VALUES(?,?,?,?)',[(f'SMART-{i+1:03d}',z,'Active',date.today().isoformat()) for i,z in enumerate(['North Ward','South Ward','East Ward','West Ward'])])
+        if not con.execute('SELECT 1 FROM users WHERE username=?',('admin',)).fetchone():
+            con.execute('INSERT INTO users(username,email,password_hash,role,created) VALUES(?,?,?,?,?)',('admin','admin@creditguard.local',generate_password_hash('admin'),'admin',now()))
+        if not con.execute('SELECT 1 FROM notices').fetchone():
+            con.execute('INSERT INTO notices(title,body,created) VALUES(?,?,?)',('Fraud screening is advisory','Predictions require human investigation. Never use this educational tool to block a genuine payment automatically.',now()))
+        con.commit()
 
-def audit(action):
-    with conn() as db: db.execute('INSERT INTO audit(user_id,action,created_at) VALUES(?,?,?)',(session.get('uid'),action,datetime.now().isoformat(timespec='seconds')))
+init_db()
+
+@app.before_request
+def prepare():
+    if 'csrf' not in session: session['csrf']=secrets.token_urlsafe(24)
+    if request.method=='POST' and request.form.get('_csrf')!=session['csrf']:
+        abort(400,description='Form security token missing or invalid. Reload the page.')
+    g.user=None
+    if session.get('uid'):
+        g.user=db().execute('SELECT id,username,email,role FROM users WHERE id=?',(session['uid'],)).fetchone()
+        if g.user is None: session.clear()
+
+@app.context_processor
+def inject(): return {'fields':FIELDS,'me':g.get('user'),'csrf_token':session.get('csrf'),'now':now()}
+
+def audit(event):
+    db().execute('INSERT INTO audits(user_id,event,created) VALUES(?,?,?)',(g.user['id'] if g.user else None,event,now()));db().commit()
 
 def login_required(fn):
     @wraps(fn)
-    def inner(*a,**kw):
-        if not session.get('uid'): return redirect(url_for('login'))
-        return fn(*a,**kw)
+    def inner(*args,**kwargs):
+        if not g.user: return redirect(url_for('login'))
+        return fn(*args,**kwargs)
     return inner
 
-def admin_required(fn):
+def admin_only(fn):
     @wraps(fn)
     @login_required
-    def inner(*a,**kw):
-        if session.get('role')!='admin': abort(403)
-        return fn(*a,**kw)
+    def inner(*args,**kwargs):
+        if g.user['role']!='admin': abort(403)
+        return fn(*args,**kwargs)
     return inner
 
-def csrf_check():
-    if request.method=='POST' and not secrets.compare_digest(str(session.get('csrf','')),str(request.form.get('csrf',''))): abort(400,'Invalid form token')
-
-@app.before_request
-def before():
-    session.setdefault('csrf',secrets.token_urlsafe(32))
-    csrf_check()
-
-@app.context_processor
-def globals_(): return {'current_user':session.get('username'),'current_role':session.get('role'),'csrf_token':session.get('csrf'),'year':date.today().year}
-
-def all_readings():
-    with conn() as db: return [{'date':r['day'],'zone':r['zone'],'consumption_liters':r['consumption_liters'],'night_flow_lph':r['night_flow_lph'],'temperature_c':r['temperature_c'],'rainfall_mm':r['rainfall_mm']} for r in db.execute('SELECT * FROM readings ORDER BY day,zone')]
-
-def zones():
-    with conn() as db: return [r[0] for r in db.execute('SELECT DISTINCT zone FROM readings ORDER BY zone')]
-
 @app.route('/')
-def index(): return redirect(url_for('dashboard') if session.get('uid') else url_for('login'))
+def index(): return redirect(url_for('dashboard') if g.user else url_for('login'))
 
 @app.route('/register',methods=['GET','POST'])
 def register():
     if request.method=='POST':
-        username=request.form.get('username','').strip();email=request.form.get('email','').strip().lower();password=request.form.get('password','')
-        if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{2,24}',username): flash('Username must be 3-25 letters/digits/underscores starting with a letter.','error')
-        elif not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email): flash('Enter a valid email.','error')
-        elif len(password)<8: flash('Use a password of at least 8 characters.','error')
+        username=request.form.get('username','').strip().lower();email=request.form.get('email','').strip().lower();password=request.form.get('password','')
+        if not re.fullmatch(r'[a-z][a-z0-9_]{2,24}',username): flash('Username: 3–25 letters, digits or underscores; start with a letter.','error')
+        elif not re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+',email): flash('Enter a valid email address.','error')
+        elif len(password)<8: flash('Password must be at least 8 characters.','error')
         else:
             try:
-                with conn() as db: db.execute('INSERT INTO users(username,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',(username,email,generate_password_hash(password),'user',datetime.now().isoformat(timespec='seconds')))
-                flash('Account created. Sign in.','success');return redirect(url_for('login'))
-            except sqlite3.IntegrityError: flash('Username or email already registered.','error')
+                db().execute('INSERT INTO users(username,email,password_hash,role,created) VALUES(?,?,?,?,?)',(username,email,generate_password_hash(password),'user',now()));db().commit()
+                flash('Account created. Please sign in.','success');return redirect(url_for('login'))
+            except sqlite3.IntegrityError: flash('Username or email is already registered.','error')
     return render_template('auth.html',mode='register')
 
 @app.route('/login',methods=['GET','POST'])
 def login():
     if request.method=='POST':
-        name=request.form.get('identifier','').strip();password=request.form.get('password','')
-        with conn() as db: user=db.execute('SELECT * FROM users WHERE username=? OR email=?',(name,name.lower())).fetchone()
-        if user and check_password_hash(user['password_hash'],password):
-            session.clear();session.update({'uid':user['id'],'username':user['username'],'role':user['role'],'csrf':secrets.token_urlsafe(32)})
-            audit('Login');return redirect(url_for('dashboard'))
-        flash('Invalid username/email or password.','error')
+        username=request.form.get('username','').strip().lower();password=request.form.get('password','')
+        u=db().execute('SELECT * FROM users WHERE username=? OR email=?',(username,username)).fetchone()
+        if u and check_password_hash(u['password_hash'],password):
+            session.clear();session['uid']=u['id'];session['csrf']=secrets.token_urlsafe(24)
+            return redirect(url_for('dashboard'))
+        flash('Invalid login credentials.','error')
     return render_template('auth.html',mode='login')
 
 @app.route('/logout',methods=['POST'])
 @login_required
-def logout():
-    audit('Logout');session.clear();return redirect(url_for('login'))
+def logout():session.clear();return redirect(url_for('login'))
 
 @app.route('/dashboard')
 @login_required
 def dashboard():
-    with conn() as db:
-        reading_count=db.execute('SELECT COUNT(*) FROM readings').fetchone()[0]
-        report_count=db.execute('SELECT COUNT(*) FROM reports').fetchone()[0]
-        device_count=db.execute('SELECT COUNT(*) FROM devices').fetchone()[0]
-        alerts=db.execute("SELECT * FROM alerts WHERE status='Active' ORDER BY id DESC LIMIT 5").fetchall()
-        recent=db.execute('SELECT day,zone,consumption_liters FROM readings ORDER BY day DESC LIMIT 12').fetchall()
-        myreports=db.execute('SELECT COUNT(*) FROM reports WHERE user_id=?',(session['uid'],)).fetchone()[0]
-    flags=screen_wastage(all_readings())
-    return render_template('dashboard.html',readings=reading_count,reports=report_count,devices=device_count,active_alerts=alerts,recent=recent,flags=flags[:6],flag_count=len(flags),myreports=myreports)
+    admin=g.user['role']=='admin';scope='' if admin else ' WHERE user_id=?';params=() if admin else (g.user['id'],)
+    rows=db().execute('SELECT risk,COUNT(*) as n FROM predictions'+scope+' GROUP BY risk',params).fetchall()
+    counts={x['risk']:x['n'] for x in rows}
+    total=sum(counts.values())
+    latest=db().execute('SELECT p.*,u.username FROM predictions p JOIN users u ON u.id=p.user_id '+('' if admin else 'WHERE p.user_id=? ')+'ORDER BY p.id DESC LIMIT 8',params).fetchall()
+    notices=db().execute('SELECT * FROM notices ORDER BY id DESC LIMIT 5').fetchall()
+    users=db().execute("SELECT COUNT(*) FROM users WHERE role='user'").fetchone()[0] if admin else None
+    return render_template('dashboard.html',total=total,counts=counts,latest=latest,notices=notices,users=users)
 
-@app.route('/analytics')
-@login_required
-def analytics():
-    with conn() as db:
-        stats=db.execute('SELECT zone, ROUND(SUM(consumption_liters),0) liters,ROUND(AVG(consumption_liters),0) average, COUNT(*) samples FROM readings GROUP BY zone ORDER BY zone').fetchall()
-        latest=db.execute('SELECT day,SUM(consumption_liters) total FROM readings GROUP BY day ORDER BY day DESC LIMIT 14').fetchall()
-    return render_template('analytics.html',stats=stats,latest=list(reversed(latest)),flags=screen_wastage(all_readings())[:20])
+DEFAULTS={'amount':'8500','hour':'23','distance_home_km':'125','distance_last_km':'95','amount_to_median_ratio':'4.2','online':'1','international':'1','failed_attempts':'2','card_age_days':'120','trusted_device':'0','transactions_last_hour':'6','repeat_merchant':'0'}
+LABELS={'amount':'Transaction amount (₹)','hour':'Hour of transaction (0–23)','distance_home_km':'Distance from home (km)','distance_last_km':'Distance from last transaction (km)','amount_to_median_ratio':'Amount / typical spending','online':'Online purchase (0 or 1)','international':'International transaction (0 or 1)','failed_attempts':'Recent failed attempts','card_age_days':'Card age in days','trusted_device':'Trusted device (0 or 1)','transactions_last_hour':'Transactions in last hour','repeat_merchant':'Known merchant (0 or 1)'}
 
-@app.route('/forecast',methods=['GET','POST'])
+@app.route('/predict',methods=['GET','POST'])
 @login_required
-def forecasting():
-    result=None;chosen=request.form.get('zone') or (zones()[0] if zones() else '')
-    days=int(request.form.get('days',7)) if request.form.get('days','7') in ('7','14','30') else 7
+def predict_page():
+    result=None;vals=dict(DEFAULTS)
     if request.method=='POST':
-        try: result=forecast(all_readings(),chosen,days)
-        except Exception as e: flash(str(e),'error')
-    pack=load()
-    return render_template('forecast.html',zones=zones(),chosen=chosen,days=days,result=result,metrics=pack['metrics'] if pack else None)
+        vals={k:request.form.get(k,'') for k in FIELDS}
+        try:
+            data=validate(vals);result=ai_predict(data)
+            con=db();con.execute('INSERT INTO predictions(user_id,created,source,inputs,score,risk,reasons) VALUES(?,?,?,?,?,?,?)',(g.user['id'],now(),'manual',json.dumps(data),result['score'],result['risk'],json.dumps(result['reasons'])));con.commit()
+            result['id']=con.execute('SELECT last_insert_rowid()').fetchone()[0]
+        except (ValueError,RuntimeError) as err: flash(str(err),'error')
+    return render_template('predict.html',vals=vals,labels=LABELS,result=result)
 
-@app.route('/wastage')
+@app.route('/batch',methods=['GET','POST'])
 @login_required
-def wastage(): return render_template('wastage.html',flags=screen_wastage(all_readings()))
-
-@app.route('/reports',methods=['GET','POST'])
-@login_required
-def reports():
+def batch():
+    summary=None;errors=[]
     if request.method=='POST':
-        zone=request.form.get('zone','').strip();loc=request.form.get('location','').strip();msg=request.form.get('description','').strip()
-        if zone not in zones() or not 3<=len(loc)<=120 or not 10<=len(msg)<=1000: flash('Select a zone, provide a location and at least 10 characters of detail.','error')
-        else:
-            with conn() as db: db.execute('INSERT INTO reports(user_id,zone,location,description,created_at) VALUES(?,?,?,?,?)',(session['uid'],zone,loc,msg,datetime.now().isoformat(timespec='seconds')))
-            audit('Created water issue report');flash('Issue submitted for human review.','success');return redirect(url_for('reports'))
-    with conn() as db:
-        if session['role']=='admin': items=db.execute('SELECT reports.*,users.username FROM reports JOIN users ON users.id=reports.user_id ORDER BY reports.id DESC').fetchall()
-        else:items=db.execute('SELECT reports.*,users.username FROM reports JOIN users ON users.id=reports.user_id WHERE reports.user_id=? ORDER BY reports.id DESC',(session['uid'],)).fetchall()
-    return render_template('reports.html',items=items,zones=zones())
-
-@app.route('/reports/<int:item_id>/update',methods=['POST'])
-@admin_required
-def update_report(item_id):
-    state=request.form.get('status');note=request.form.get('note','').strip()[:500]
-    if state not in ('Submitted','Investigating','Resolved','Rejected'): abort(400)
-    with conn() as db: db.execute('UPDATE reports SET status=?,response_note=? WHERE id=?',(state,note,item_id))
-    audit(f'Updated report {item_id} to {state}');flash('Report updated.','success');return redirect(url_for('reports'))
-
-@app.route('/alerts',methods=['GET','POST'])
-@login_required
-def alerts():
-    if request.method=='POST':
-        if session['role']!='admin':abort(403)
-        zone=request.form.get('zone','').strip();title=request.form.get('title','').strip();msg=request.form.get('message','').strip()
-        if zone not in zones() or not 3<=len(title)<=100 or not 10<=len(msg)<=800: flash('Complete valid zone, title and message.','error')
-        else:
-            with conn() as db:db.execute('INSERT INTO alerts(zone,title,message,created_at) VALUES(?,?,?,?)',(zone,title,msg,datetime.now().isoformat(timespec='seconds')))
-            audit('Published in-app alert');flash('Alert published in app (not SMS).','success');return redirect(url_for('alerts'))
-    with conn() as db: items=db.execute('SELECT * FROM alerts ORDER BY id DESC').fetchall()
-    return render_template('alerts.html',items=items,zones=zones())
-
-@app.route('/alerts/<int:item_id>/close',methods=['POST'])
-@admin_required
-def close_alert(item_id):
-    with conn() as db: db.execute("UPDATE alerts SET status='Closed' WHERE id=?",(item_id,))
-    audit('Closed alert '+str(item_id));return redirect(url_for('alerts'))
-
-@app.route('/devices',methods=['GET','POST'])
-@admin_required
-def devices():
-    if request.method=='POST':
-        code=request.form.get('code','').strip().upper();zone=request.form.get('zone','')
-        if not re.fullmatch(r'[A-Z0-9-]{3,32}',code) or zone not in zones(): flash('Invalid meter ID or zone','error')
+        upload=request.files.get('file')
+        if not upload or not secure_filename(upload.filename).lower().endswith('.csv'):
+            flash('Choose a .csv file.','error')
         else:
             try:
-                with conn() as db:db.execute('INSERT INTO devices(code,zone,installed_at) VALUES(?,?,?)',(code,zone,date.today().isoformat()))
-                audit('Registered meter '+code);flash('Meter registered.','success');return redirect(url_for('devices'))
-            except sqlite3.IntegrityError:flash('Meter ID already exists.','error')
-    with conn() as db:items=db.execute('SELECT * FROM devices ORDER BY id DESC').fetchall()
-    return render_template('devices.html',items=items,zones=zones())
+                decoded=upload.read(2*1024*1024+1)
+                if len(decoded)>2*1024*1024: raise ValueError('CSV is limited to 2 MB')
+                reader=csv.DictReader(io.StringIO(decoded.decode('utf-8-sig')))
+                if not reader.fieldnames or any(k not in reader.fieldnames for k in FIELDS): raise ValueError('CSV columns must include all 12 required fields.')
+                processed=[]
+                for i,row in enumerate(reader,2):
+                    if i>501: raise ValueError('Maximum 500 rows per upload')
+                    try: processed.append((validate(row),i))
+                    except ValueError as e: errors.append(f'Row {i}: {e}')
+                if errors: raise ValueError('Fix all invalid rows; no rows saved.')
+                if not processed: raise ValueError('CSV contains no data rows')
+                results=[(data,ai_predict(data)) for data,_ in processed]
+                con=db()
+                with con:
+                    for data,r in results:
+                        con.execute('INSERT INTO predictions(user_id,created,source,inputs,score,risk,reasons) VALUES(?,?,?,?,?,?,?)',(g.user['id'],now(),'batch',json.dumps(data),r['score'],r['risk'],json.dumps(r['reasons'])))
+                summary={'count':len(results),'high':sum(r['risk']=='High' for _,r in results),'review':sum(r['risk']=='Review' for _,r in results),'low':sum(r['risk']=='Low' for _,r in results)}
+            except (UnicodeDecodeError,ValueError,RuntimeError) as e:flash(str(e),'error')
+    return render_template('batch.html',summary=summary,errors=errors)
 
-@app.route('/data',methods=['GET','POST'])
-@admin_required
-def data_manager():
-    if request.method=='POST':
-        f=request.files.get('file')
-        if not f or not f.filename.lower().endswith('.csv'):flash('Upload a CSV file.','error')
-        else:
-            try:
-                raw=f.read().decode('utf-8-sig');rows=list(csv.DictReader(io.StringIO(raw)))
-                if not rows or len(rows)>30000:raise ValueError('CSV must have 1-30,000 rows')
-                df=prepare(rows)
-                values=[(r.date.date().isoformat(),r.zone,float(r.consumption_liters),float(r.night_flow_lph),float(r.temperature_c),float(r.rainfall_mm),'admin uploaded') for r in df.itertuples()]
-                with conn() as db:
-                    db.executemany('INSERT INTO readings(day,zone,consumption_liters,night_flow_lph,temperature_c,rainfall_mm,source) VALUES(?,?,?,?,?,?,?) ON CONFLICT(day,zone) DO UPDATE SET consumption_liters=excluded.consumption_liters,night_flow_lph=excluded.night_flow_lph,temperature_c=excluded.temperature_c,rainfall_mm=excluded.rainfall_mm,source=excluded.source',values)
-                audit('Imported '+str(len(values))+' meter records');flash(f'Imported/updated {len(values)} validated readings. Retrain the model to incorporate them.','success');return redirect(url_for('data_manager'))
-            except (UnicodeError,ValueError,KeyError) as e:flash('CSV rejected: '+str(e),'error')
-    with conn() as db:
-        rows=db.execute('SELECT day,zone,consumption_liters,night_flow_lph,source FROM readings ORDER BY day DESC,zone LIMIT 18').fetchall()
-        count=db.execute('SELECT COUNT(*) FROM readings').fetchone()[0]
-    return render_template('data.html',items=rows,count=count)
+@app.route('/history')
+@login_required
+def history():
+    admin=g.user['role']=='admin'
+    status=request.args.get('risk','')
+    if status not in ('','High','Review','Low'):status=''
+    sql='SELECT p.*,u.username FROM predictions p JOIN users u ON u.id=p.user_id WHERE 1=1';params=[]
+    if not admin:sql+=' AND p.user_id=?';params.append(g.user['id'])
+    if status:sql+=' AND p.risk=?';params.append(status)
+    items=db().execute(sql+' ORDER BY p.id DESC LIMIT 300',params).fetchall()
+    return render_template('history.html',items=items,risk=status)
 
-@app.route('/training',methods=['GET','POST'])
-@admin_required
-def training():
+@app.route('/transaction/<int:pid>')
+@login_required
+def transaction(pid):
+    p=db().execute('SELECT p.*,u.username FROM predictions p JOIN users u ON p.user_id=u.id WHERE p.id=?',(pid,)).fetchone()
+    if not p:abort(404)
+    if g.user['role']!='admin' and p['user_id']!=g.user['id']:abort(403)
+    return render_template('transaction.html',item=p,values=json.loads(p['inputs']),reasons=json.loads(p['reasons']),labels=LABELS)
+
+@app.route('/transaction/<int:pid>/review',methods=['POST'])
+@admin_only
+def review(pid):
+    status=request.form.get('status','');note=request.form.get('note','').strip()[:500]
+    if status not in ('unreviewed','under_review','confirmed_fraud','cleared'):abort(400)
+    cur=db().execute('UPDATE predictions SET review_status=?,review_note=? WHERE id=?',(status,note,pid))
+    db().commit()
+    if cur.rowcount==0:abort(404)
+    audit(f'Updated transaction #{pid} review to {status}')
+    flash('Human review saved.','success');return redirect(url_for('transaction',pid=pid))
+
+@app.route('/admin/train',methods=['GET','POST'])
+@admin_only
+def train_page():
     if request.method=='POST':
         try:
-            metric=train(all_readings());audit('Trained demand forecast model');flash('CPU model trained and chronologically evaluated.','success')
-        except Exception as e:flash(str(e),'error')
-        return redirect(url_for('training'))
-    pack=load()
-    return render_template('training.html',metric=pack['metrics'] if pack else None)
+            up=request.files.get('dataset');path=ROOT/'datasets'/'transactions_synthetic.csv'
+            if up and up.filename:
+                if not secure_filename(up.filename).lower().endswith('.csv'): raise ValueError('Upload CSV only')
+                raw=up.read(2*1024*1024+1)
+                if len(raw)>2*1024*1024:raise ValueError('Max dataset size is 2 MB for this demo')
+                path=ROOT/'datasets'/'admin_training.csv'
+                # Write temporarily, verify training before adopting as current dataset
+                tmp=ROOT/'datasets'/'upload_pending.csv';tmp.write_bytes(raw)
+                metrics=ai_train(tmp)
+                tmp.replace(path)
+                # correct metadata in persisted model/metrics
+                import joblib
+                bundle=joblib.load(MODEL);bundle['data_source']=path.name;joblib.dump(bundle,MODEL)
+                metrics['data_source']=path.name;metrics['synthetic_demo']=False;METRICS.write_text(json.dumps(metrics,indent=2))
+            else:metrics=ai_train(path)
+            audit('Retrained fraud classifier');flash(f"Training finished: test fraud F1 {metrics['f1_fraud']:.2f}",'success')
+        except Exception as e:flash('Training failed: '+str(e),'error')
+        return redirect(url_for('train_page'))
+    metrics=json.loads(METRICS.read_text()) if METRICS.exists() else None
+    return render_template('train.html',metrics=metrics)
 
-@app.route('/users')
-@admin_required
-def users():
-    with conn() as db:items=db.execute('SELECT id,username,email,role,created_at FROM users ORDER BY id DESC').fetchall()
-    return render_template('users.html',items=items)
+@app.route('/admin/users')
+@admin_only
+def users(): return render_template('users.html',items=db().execute('SELECT id,username,email,role,created FROM users ORDER BY id').fetchall())
 
-@app.route('/audit')
-@admin_required
-def auditing():
-    with conn() as db:items=db.execute('SELECT audit.*,users.username FROM audit LEFT JOIN users ON audit.user_id=users.id ORDER BY audit.id DESC LIMIT 100').fetchall()
-    return render_template('audit.html',items=items)
+@app.route('/admin/notices',methods=['GET','POST'])
+@admin_only
+def notices():
+    if request.method=='POST':
+        title=request.form.get('title','').strip()[:100];body=request.form.get('body','').strip()[:1200]
+        if not title or len(body)<10:flash('Add title and at least 10 characters of notice text.','error')
+        else:
+            db().execute('INSERT INTO notices(title,body,created) VALUES(?,?,?)',(title,body,now()));db().commit();audit('Published notice')
+            flash('Announcement posted.','success');return redirect(url_for('notices'))
+    return render_template('notices.html',items=db().execute('SELECT * FROM notices ORDER BY id DESC').fetchall())
 
-@app.route('/export/readings.csv')
-@admin_required
-def export_readings():
-    out=io.StringIO();w=csv.writer(out);w.writerow(COLS)
-    for r in all_readings():w.writerow([r[c] for c in COLS])
-    return Response(out.getvalue(),mimetype='text/csv',headers={'Content-Disposition':'attachment; filename=water_readings.csv'})
+@app.route('/admin/audit')
+@admin_only
+def audit_page():return render_template('audit.html',items=db().execute('SELECT a.*,u.username FROM audits a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id DESC LIMIT 200').fetchall())
+
+@app.route('/export.csv')
+@login_required
+def export():
+    sql='SELECT p.id,u.username,p.created,p.source,p.score,p.risk,p.review_status,p.review_note FROM predictions p JOIN users u ON p.user_id=u.id';args=[]
+    if g.user['role']!='admin':sql+=' WHERE p.user_id=?';args=[g.user['id']]
+    sql+=' ORDER BY p.id DESC'
+    rows=db().execute(sql,args).fetchall();buf=io.StringIO();writer=csv.writer(buf)
+    writer.writerow(['id','user','created','source','score_percent','risk','review_status','review_note'])
+    for row in rows:writer.writerow(tuple(row))
+    return Response(buf.getvalue(),mimetype='text/csv',headers={'Content-Disposition':'attachment; filename=creditguard_report.csv','Cache-Control':'no-store'})
 
 @app.route('/profile',methods=['GET','POST'])
 @login_required
 def profile():
     if request.method=='POST':
         old=request.form.get('old_password','');new=request.form.get('new_password','')
-        with conn() as db:u=db.execute('SELECT * FROM users WHERE id=?',(session['uid'],)).fetchone()
-        if not check_password_hash(u['password_hash'],old):flash('Current password incorrect.','error')
+        full=db().execute('SELECT password_hash FROM users WHERE id=?',(g.user['id'],)).fetchone()
+        if not check_password_hash(full['password_hash'],old):flash('Current password incorrect.','error')
         elif len(new)<8:flash('New password must be at least 8 characters.','error')
         else:
-            with conn() as db:db.execute('UPDATE users SET password_hash=? WHERE id=?',(generate_password_hash(new),session['uid']))
-            audit('Changed password');flash('Password updated.','success');return redirect(url_for('profile'))
+            db().execute('UPDATE users SET password_hash=? WHERE id=?',(generate_password_hash(new),g.user['id']));db().commit();audit('Changed password');flash('Password updated.','success')
     return render_template('profile.html')
 
 @app.errorhandler(403)
+def forbidden(e):return render_template('error.html',message='Access denied.'),403
 @app.errorhandler(404)
+def missing(e):return render_template('error.html',message='Page or record not found.'),404
+@app.errorhandler(413)
+def too_large(e):return render_template('error.html',message='Upload too large.'),413
 @app.errorhandler(400)
-def error(e):return render_template('error.html',message=str(e)),e.code
+def bad_request(e):return render_template('error.html',message='Bad request. Reload form and try again.'),400
 
-if __name__=='__main__':
-    init_db();app.run(host='127.0.0.1',port=int(os.environ.get('PORT','5000')),debug=False)
+if __name__=='__main__': app.run(host='127.0.0.1',port=int(os.getenv('PORT','5000')),debug=False)
